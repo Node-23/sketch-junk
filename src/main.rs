@@ -11,6 +11,136 @@ use std::sync::{Arc, Mutex};
 
 const DEFAULT_VRAY: &str = r"C:\Program Files\Chaos\V-Ray\V-Ray for SketchUp\extension\vrayappsdk\bin\vray.exe";
 const MAX_LOG_LINES: usize = 3000;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const REPO: &str = "Node-23/sketch-junk";
+const INSTALLER_ASSET: &str = "Instalador-VRayFila.exe";
+
+// ---------- atualização automática (GitHub Releases) ----------
+
+#[derive(Clone)]
+struct UpdateInfo {
+    version: String,
+    url: String,
+}
+
+#[derive(Clone)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(UpdateInfo),
+    Downloading,
+    Error(String),
+}
+
+/// "v1.2.3" -> (1, 2, 3); partes que faltam valem 0.
+fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
+    let mut it = v.trim().trim_start_matches('v').split('.');
+    let mut next = || -> Option<u32> {
+        match it.next() {
+            Some(p) => p.split(['-', '+']).next()?.parse().ok(),
+            None => Some(0),
+        }
+    };
+    Some((next()?, next()?, next()?))
+}
+
+fn is_newer(remote: &str, local: &str) -> bool {
+    match (parse_version(remote), parse_version(local)) {
+        (Some(r), Some(l)) => r > l,
+        _ => false,
+    }
+}
+
+fn http_agent(secs: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(secs)))
+        .build()
+        .into()
+}
+
+fn fetch_latest() -> Result<Option<UpdateInfo>, String> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let mut resp = match http_agent(15)
+        .get(&url)
+        .header("User-Agent", format!("vray-fila/{VERSION}"))
+        .header("Accept", "application/vnd.github+json")
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::StatusCode(404)) => return Ok(None), // ainda sem releases
+        Err(e) => return Err(format!("não foi possível consultar o GitHub: {e}")),
+    };
+    let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let tag = json["tag_name"].as_str().ok_or("release sem tag_name")?;
+    if !is_newer(tag, VERSION) {
+        return Ok(None);
+    }
+    let asset_url = json["assets"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(INSTALLER_ASSET)))
+        .and_then(|x| x["browser_download_url"].as_str())
+        .ok_or_else(|| format!("a release {tag} não tem o arquivo {INSTALLER_ASSET}"))?;
+    Ok(Some(UpdateInfo {
+        version: tag.trim_start_matches('v').to_string(),
+        url: asset_url.to_string(),
+    }))
+}
+
+fn check_for_update(state: Arc<Mutex<UpdateState>>, ctx: egui::Context) {
+    *state.lock().unwrap() = UpdateState::Checking;
+    std::thread::spawn(move || {
+        let result = match fetch_latest() {
+            Ok(Some(info)) => UpdateState::Available(info),
+            Ok(None) => UpdateState::UpToDate,
+            Err(e) => UpdateState::Error(e),
+        };
+        *state.lock().unwrap() = result;
+        ctx.request_repaint();
+    });
+}
+
+/// Baixa o instalador, executa em modo silencioso e encerra o programa.
+fn download_and_install(info: UpdateInfo, state: Arc<Mutex<UpdateState>>, ctx: egui::Context) {
+    *state.lock().unwrap() = UpdateState::Downloading;
+    std::thread::spawn(move || {
+        let run = || -> Result<(), String> {
+            let dir = std::env::temp_dir().join("VRayFila-update");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let file = dir.join(INSTALLER_ASSET);
+            let resp = http_agent(300)
+                .get(&info.url)
+                .header("User-Agent", format!("vray-fila/{VERSION}"))
+                .call()
+                .map_err(|e| format!("falha ao baixar: {e}"))?;
+            let mut out = std::fs::File::create(&file).map_err(|e| e.to_string())?;
+            let n = std::io::copy(&mut resp.into_body().into_reader(), &mut out)
+                .map_err(|e| format!("falha ao baixar: {e}"))?;
+            drop(out);
+            if n < 100_000 {
+                return Err(format!("download incompleto ({n} bytes)"));
+            }
+            let mut cmd = Command::new(&file);
+            cmd.arg("/S");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000 | 0x0000_0008); // sem janela + destacado
+            }
+            cmd.spawn().map_err(|e| format!("falha ao executar o instalador: {e}"))?;
+            Ok(())
+        };
+        match run() {
+            // o instalador espera o programa fechar para trocar o .exe
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                *state.lock().unwrap() = UpdateState::Error(e);
+                ctx.request_repaint();
+            }
+        }
+    });
+}
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum Format {
@@ -179,10 +309,14 @@ struct App {
     stop: Arc<AtomicBool>,
     last_saved: String,
     log_path: Option<PathBuf>,
+    update: Arc<Mutex<UpdateState>>,
+    update_dismissed: bool,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(ctx: egui::Context) -> Self {
+        let update = Arc::new(Mutex::new(UpdateState::Idle));
+        check_for_update(update.clone(), ctx);
         App {
             cfg: load_config(),
             scenes: Vec::new(),
@@ -192,6 +326,8 @@ impl App {
             stop: Arc::new(AtomicBool::new(false)),
             last_saved: String::new(),
             log_path: None,
+            update,
+            update_dismissed: false,
         }
     }
 
@@ -530,7 +666,43 @@ impl eframe::App for App {
                     });
             });
 
+        let update_state = self.update.lock().unwrap().clone();
         egui::CentralPanel::default().show(ui, |ui| {
+            match &update_state {
+                UpdateState::Available(info) if !self.update_dismissed => {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "🔔 Nova versão {} disponível (você tem {VERSION})",
+                                info.version
+                            ));
+                            if ui
+                                .add_enabled(!running, egui::Button::new("Atualizar agora"))
+                                .on_disabled_hover_text("Termine ou pare a fila antes de atualizar")
+                                .clicked()
+                            {
+                                download_and_install(info.clone(), self.update.clone(), ctx.clone());
+                            }
+                            if ui.button("Depois").clicked() {
+                                self.update_dismissed = true;
+                            }
+                        });
+                    });
+                }
+                UpdateState::Downloading => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Baixando a atualização… o programa vai fechar e reabrir sozinho.");
+                    });
+                }
+                UpdateState::Error(e) => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(220, 90, 90),
+                        format!("Atualização: {e}"),
+                    );
+                }
+                _ => {}
+            }
             ui.add_enabled_ui(!running, |ui| {
                 egui::Grid::new("cfg").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
                     ui.label("vray.exe");
@@ -664,6 +836,22 @@ impl eframe::App for App {
                 {
                     open_folder(&dir);
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let checking = matches!(update_state, UpdateState::Checking);
+                    if ui
+                        .add_enabled(!checking && !running, egui::Button::new("Buscar atualizações"))
+                        .clicked()
+                    {
+                        self.update_dismissed = false;
+                        check_for_update(self.update.clone(), ctx.clone());
+                    }
+                    let status = match &update_state {
+                        UpdateState::Checking => " · verificando…",
+                        UpdateState::UpToDate => " · atualizado",
+                        _ => "",
+                    };
+                    ui.weak(format!("v{VERSION}{status}"));
+                });
             });
             if !statuses.is_empty() {
                 let total = statuses.len();
@@ -746,9 +934,9 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "V-Ray Fila de Render",
+        &format!("V-Ray Fila de Render v{VERSION}"),
         options,
-        Box::new(|_cc| Ok(Box::new(App::new()))),
+        Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone())))),
     )
 }
 
@@ -763,5 +951,33 @@ mod tests {
         assert_eq!(parse_percent("Memory usage 80%"), None);
         assert_eq!(parse_percent("Rendering started"), None);
         assert_eq!(parse_percent("Rendering 250%"), None);
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn version_compare() {
+        assert!(is_newer("v0.2.0", "0.1.0"));
+        assert!(is_newer("1.0.0", "0.9.9"));
+        assert!(is_newer("v0.1.10", "0.1.9"));
+        assert!(!is_newer("v0.1.0", "0.1.0"));
+        assert!(!is_newer("v0.0.9", "0.1.0"));
+        assert!(!is_newer("lixo", "0.1.0"));
+        assert!(is_newer("v1.2", "1.1.9"));
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    /// Chama a API real do GitHub. Rode com: cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn latest_release_lookup() {
+        let r = super::fetch_latest();
+        println!("{:?}", r.as_ref().map(|o| o.as_ref().map(|i| i.version.clone())));
+        assert!(r.is_ok());
     }
 }
