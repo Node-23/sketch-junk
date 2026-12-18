@@ -1,4 +1,8 @@
-# V-Ray Fila de Render
+<p align="center">
+  <img src="assets/icon-256.png" alt="Ícone do V-Ray Fila de Render" width="128">
+</p>
+
+<h1 align="center">V-Ray Fila de Render</h1>
 
 Programa para Windows que renderiza vários arquivos `.vrscene` (exportados do SketchUp com V-Ray) **em fila**, um após o outro, usando o V-Ray Standalone. Cada cena mantém as próprias configurações, então não é preciso ficar na frente do computador trocando de cena e clicando em renderizar.
 
